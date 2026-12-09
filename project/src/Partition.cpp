@@ -1,7 +1,6 @@
 #include "Partition.hpp"
 
 #include <iostream>
-#include <cmath>
 
 #include <parmetis.h>
 #include <parhip_interface.h>
@@ -41,6 +40,7 @@ std::string Partition::getVizTopologyPath() const {
 }
 
 void Partition::run(const CSR& csr) {
+    zoltan2_sphynx_error = 0;
     actualParts = nparts;
     actualImbalance = imbalance;
     ret = 0;
@@ -74,6 +74,8 @@ void Partition::run(const CSR& csr) {
     }
     else if(type == Type::SCOTCH && ret != 0)
         std::cerr << "SCOTCH returned error code " << ret << "; rank: " << csr.rank << std::endl;
+    else if(type == Type::ZOLTAN2_SPHYNX && zoltan2_sphynx_error != 0) {
+    }
     else if(csr.rank == 0)
         std::cout << getPartitionName() << " completed successfully!" << std::endl;
 }
@@ -197,32 +199,78 @@ void Partition::run_zoltan2_sphynx(const CSR& csr) {
     graph->fillComplete();
 
     adapter_t adapter(graph, 0);
-    Teuchos::ParameterList params;
-    params.set("num_global_parts", nparts);
-
-    Teuchos::RCP<Teuchos::ParameterList> sP = Teuchos::rcp(new Teuchos::ParameterList());
+    /*Teuchos::ParameterList params;*/
+    Teuchos::RCP<Teuchos::ParameterList> params = Teuchos::rcp(new Teuchos::ParameterList());
+    params->set("num_global_parts", nparts);
+    Teuchos::RCP<Teuchos::ParameterList> sP     = Teuchos::rcp(new Teuchos::ParameterList());
     sP->set("sphynx_skip_preprocessing", true);
     sP->set("sphynx_problem_type", sphynx_problem_type);
     sP->set("sphynx_preconditioner_type", sphynx_preconditioner_type);
-    sP->set("sphynx_tolerance", 1.0 / std::pow(10.0, sphynx_tolerance_pow));
+    if(sphynx_tolerance_pow != 0) 
+        sP->set("sphynx_tolerance", 1.0 / std::pow(10.0, sphynx_tolerance_pow));
+
+    /*новые*/
+    sP->set("sphynx_initial_guess", "constants");
+    sP->set("sphynx_use_full_ortho", true);    
 
     if (suppress_output) {
-        params.set("debug_level", "no_status");
+        params->set("debug_level", "no_status");
         sP->set("sphynx_verbosity", 0); 
     }
 
-    Zoltan2::SphynxProblem<adapter_t> problem(&adapter, &params, sP);
+    Zoltan2::SphynxProblem<adapter_t> problem(&adapter, params.get(), sP);
+
+    int local_error = 0;
+    std::string error_msg = "";
 
     MPI_Barrier(MPI_COMM_WORLD);
     time_solve = MPI_Wtime();
-    problem.solve();
-    MPI_Barrier(MPI_COMM_WORLD);
+    try {
+        problem.solve();
+    } catch (const std::exception& e) {
+        local_error = 1;
+        error_msg = e.what();
+    } catch (...) {
+        local_error = 1;
+        error_msg = "Unknown exception in Zoltan2 Sphynx solve";
+    }
+
+    MPI_Allreduce(&local_error, &zoltan2_sphynx_error, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+
     time_solve = MPI_Wtime() - time_solve;
 
-    auto sol = problem.getSolution();
-    const int* pLV = sol.getPartListView();
-    for (size_t i = 0; i < (size_t)csr.local_rows; ++i) partition[i] = (int)(pLV[i]);
+     if (zoltan2_sphynx_error == 1) {
+        int root_error_rank = (local_error == 1) ? csr.rank : csr.size;
+        int global_root_error_rank;
+        MPI_Allreduce(&root_error_rank, &global_root_error_rank, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+
+        if (csr.rank == 0) {
+            std::cerr << "\n[ERROR] Partitioning failed!" << std::endl;
+            if (global_root_error_rank == 0) {
+                std::cerr << "Rank 0 reports: " << error_msg << std::endl;
+            } else {
+                int msg_len = 0;
+                MPI_Status status;
+                MPI_Recv(&msg_len, 1, MPI_INT, global_root_error_rank, 99, MPI_COMM_WORLD, &status);
+                std::vector<char> buffer(msg_len + 1, 0);
+                MPI_Recv(buffer.data(), msg_len, MPI_CHAR, global_root_error_rank, 100, MPI_COMM_WORLD, &status);
+                std::cerr << "Rank " << global_root_error_rank << " reports: " << buffer.data() << std::endl;
+            }
+            std::cerr << "[!] Fallback: partition map filled with zeros.\n" << std::endl;
+        } else if (csr.rank == global_root_error_rank) {
+            int msg_len = (int)error_msg.length();
+            MPI_Send(&msg_len, 1, MPI_INT, 0, 99, MPI_COMM_WORLD);
+            MPI_Send(error_msg.c_str(), msg_len, MPI_CHAR, 0, 100, MPI_COMM_WORLD);
+        }
+        std::fill(partition.begin(), partition.end(), 0);
+        ret = -1; 
+    } else {
+        auto sol = problem.getSolution();
+        const int* pLV = sol.getPartListView();
+        for (size_t i = 0; i < (size_t)csr.local_rows; ++i) partition[i] = (int)(pLV[i]);
+    }
 }
+
 
 void Partition::run_zoltan_phg(const CSR& csr) {
     typedef Tpetra::CrsGraph<> graph_t;
@@ -261,14 +309,6 @@ void Partition::run_zoltan_phg(const CSR& csr) {
 
     zparams.set("SEED", std::to_string(seed));
     zparams.set("DETERMINISTIC", "TRUE");  
-    if(phg_strat_name == "strong") {
-        zparams.set("PHG_EDGE_SIZE_THRESHOLD", "1.0");      /*не пропускаем вершины с больщим сичлом связей. порог пропуска по умолчанию 25%*/ 
-        /*zparams.set("PHG_COARSENING_METHOD", "ipm");*/
-        zparams.set("PHG_COARSENING_METHOD_FAST", "ipm"); 
-        zparams.set("PHG_COARSENING_LIMIT", "500");           /*порог остановки сжатия. по умолчанию 100*/
-        zparams.set("PHG_REFINEMENT_QUALITY", "5.0");        /* Коэффициент «упорства» при уточнении границ. по умолчанию 1*/
-        zparams.set("PHG_REFINEMENT_LOOP_LIMIT", "20");     /*Количество итераций уточнения на каждом уровне. по умолчанию 10*/
-    }
     
     if(suppress_output) zparams.set("DEBUG_LEVEL", "0");
 

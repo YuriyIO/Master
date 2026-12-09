@@ -73,7 +73,8 @@ void start_partitions(const CSR& csr, Partition& partition, PartitionMetrics& pa
     auto run_partition_and_save_stats = [&csr, &partition, &partitionMetrics, graph_viz]() {
         if (!partition_exist(partition.getReportPath(), csr.rank)) {
             partition.run(csr);
-            partitionMetrics.save_partition_info(partition, partition.actualParts, csr);
+            if(partition.zoltan2_sphynx_error == 0)
+                partitionMetrics.save_partition_info(partition, partition.actualParts, csr);
             if (graph_viz) {
                 partitionMetrics.save_partition_vec(partition, csr);
             }
@@ -100,7 +101,7 @@ void start_partitions(const CSR& csr, Partition& partition, PartitionMetrics& pa
 
     /*ParHIP*/
     partition.type = Partition::Type::KAHIP;
-    std::vector<std::string> kahip_strats = {"ULTRAFASTMESH", "FASTMESH"};/*{"ULTRAFASTMESH", "FASTMESH", "ECOMESH"}; ECOMESH зависает на маленьких графах */
+    std::vector<std::string> kahip_strats = {"ULTRAFASTMESH", "FASTMESH", "ECOMESH"}; /*{"ULTRAFASTMESH", "FASTMESH", "ECOMESH"}; */
     for (const auto& strat : kahip_strats) {
         partition.kahip_strat_name = strat;
         run_partition_and_save_stats();
@@ -122,17 +123,18 @@ void start_partitions(const CSR& csr, Partition& partition, PartitionMetrics& pa
 
     /*Zoltan2 sphynx*/
     partition.type = Partition::Type::ZOLTAN2_SPHYNX;
-    std::vector<std::string> sphynx_types = {"combinatorial", "generalized", "normalized"};/*{"combinatorial", "generalized", "normalized"};*/
-    std::vector<std::string> sphynx_preconds = {"muelu"};/*{"muelu", "jacobi", "polynomial"};*/
-    std::vector<int> tolerances = {4, 6, 8}; /*{4, 6, 8};*/
+    std::vector<std::string> sphynx_types = {"combinatorial", "generalized"};/*{"combinatorial", "generalized", "normalized"};*/
+    std::vector<std::string> sphynx_preconds = {"muelu", "polynomial", "jacobi"};/*{"muelu", "jacobi", "polynomial"};*/
+    std::vector<int> tolerances = {0, 4, 6, 8}; /*{4, 6, 8};*/
 
-    for(const auto& type : sphynx_types) {
-        for(const auto& prec : sphynx_preconds) {
-            for(int tol : tolerances) {
+    for(const auto& prec : sphynx_preconds) {
+        for(const auto& type : sphynx_types) {
+            for(const auto& pow :tolerances) {
                 partition.sphynx_problem_type = type;
                 partition.sphynx_preconditioner_type = prec;
-                partition.sphynx_tolerance_pow = tol;
+                partition.sphynx_tolerance_pow = pow;
                 run_partition_and_save_stats();
+
             }
         }
     }

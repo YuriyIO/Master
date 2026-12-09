@@ -20,6 +20,9 @@ public:
 
     std::vector<std::vector<int>> neighbours;
 
+    std::vector<int> domainDepth;
+    std::vector<std::vector<int>> rev_export;
+
     PartitionMetrics();
 
     void save_partition_info(const Partition& partition, const int actualParts, const CSR& csr);
@@ -53,6 +56,12 @@ private:
     std::string getFileName(const std::string& filename);
     void saveMetricsToFile(const Partition& partition, const int cutEdge, const int rank, const std::string filename);
     void computeConnectedComponents(const std::vector<int>& partition, const int actualParts, const CSR& csr);
+
+    void exchange_ghost_active(const std::vector<int>& active, std::vector<int>& ghost_active);
+    std::vector<int> computeComponentsForActive(const std::vector<int>& partition, const int actualParts, const CSR& csr, const std::vector<int>& active, const std::vector<int>& ghost_active, const std::vector<char>& stopped);
+    void exchange_ghost_active_delta_and_recheck(const std::vector<int>& removed_list, std::vector<int>& ghost_active, std::vector<int>& next_frontier, std::vector<char>& in_frontier, const std::vector<int>& partition, const std::vector<int>& active, const std::vector<char>& stopped, const CSR& csr);    
+    void computeDomainDepth(const std::vector<int>& partition, const int actualParts, const CSR& csr);
+
 };
 
 #endif

@@ -27,6 +27,7 @@ public:
     int cutEdge;
     int ret;
     Type type;
+    int zoltan2_sphynx_error;
 
     const int seed;
     const bool suppress_output;

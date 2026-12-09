@@ -8,9 +8,11 @@ CSR::CSR(const int rank, const int size, const std::string& filename)
 
 void CSR::readGraph() {
     readCSR();
+    sortRows();
+    computeVtxDist();
+    symmetrize();
     addDiagElems();
     deleteDiagElems();
-    computeVtxDist();
 }
 
 void CSR::printCSR() {
@@ -137,7 +139,7 @@ void CSR::readCSR() {
     nnz = header[1];
     
     int base = nrows / size;
-    int rem = nrows % size;
+    int rem = nrows % size; 
     
     local_rows = base + (rank < rem ? 1 : 0);
     start_row = rank * base + std::min(rank, rem);
@@ -247,4 +249,110 @@ void CSR::computeVtxDist() {
     for (int i = 0; i < size; i++) {
         vtxdist[i + 1] = vtxdist[i] + all_local_rows[i];
     }
+}
+
+void CSR::sortRows() {
+    for (int i = 0; i < local_rows; i++) {
+        std::sort(cols.begin() + rows[i], cols.begin() + rows[i + 1]);
+    }
+}
+
+int CSR::findOwnerRank(int v) const {
+    int left = 0, right = static_cast<int>(vtxdist.size()) - 1;
+    while (left < right - 1) {
+        int mid = (left + right) / 2;
+        if (v < vtxdist[mid]) right = mid;
+        else                  left  = mid;
+    }
+    return left;
+}
+
+bool CSR::edgeExists(int row_loc, int u_glob) const {
+    auto begin = cols.begin() + rows[row_loc];
+    auto end   = cols.begin() + rows[row_loc + 1];
+    auto it    = std::lower_bound(begin, end, u_glob);
+    return it != end && *it == u_glob;
+}
+
+void CSR::symmetrize() {
+    std::vector<std::vector<int>> to_send(size);
+    for (int p = 0; p < size; p++) to_send[p].reserve(64);
+
+    std::vector<std::vector<int>> add_to_row(local_rows);
+
+    for (int i = 0; i < local_rows; i++) {
+        const int u_glob = start_row + i;
+
+        for (int j = rows[i]; j < rows[i + 1]; j++) {
+            const int v_glob = cols[j];
+            if (v_glob == u_glob) continue;
+
+            const int owner = findOwnerRank(v_glob);
+            if (owner == rank) {
+                const int v_loc = v_glob - start_row;
+                if (!edgeExists(v_loc, u_glob)) {
+                    add_to_row[v_loc].push_back(u_glob);
+                }
+            } else {
+                to_send[owner].push_back(u_glob);
+                to_send[owner].push_back(v_glob);
+            }
+        }
+    }
+
+    std::vector<int> send_counts(size), recv_counts(size);
+    for (int p = 0; p < size; p++)
+        send_counts[p] = static_cast<int>(to_send[p].size());
+
+    MPI_Alltoall(send_counts.data(), 1, MPI_INT,
+                 recv_counts.data(), 1, MPI_INT, MPI_COMM_WORLD);
+
+    std::vector<int> send_displs(size, 0), recv_displs(size, 0);
+    int total_send = 0, total_recv = 0;
+    for (int p = 0; p < size; p++) {
+        send_displs[p] = total_send; total_send += send_counts[p];
+        recv_displs[p] = total_recv; total_recv += recv_counts[p];
+    }
+
+    std::vector<int> send_buf(std::max(total_send, 1), 0);
+    std::vector<int> recv_buf(std::max(total_recv, 1), 0);
+    for (int p = 0; p < size; p++)
+        std::copy(to_send[p].begin(), to_send[p].end(),
+                  send_buf.begin() + send_displs[p]);
+
+    MPI_Alltoallv(send_buf.data(), send_counts.data(), send_displs.data(), MPI_INT,
+                recv_buf.data(), recv_counts.data(), recv_displs.data(), MPI_INT,
+                MPI_COMM_WORLD);
+
+    for (int i = 0; i < total_recv; i += 2) {
+        const int u_glob = recv_buf[i];
+        const int v_glob = recv_buf[i + 1];
+        const int v_loc  = v_glob - start_row;
+        add_to_row[v_loc].push_back(u_glob);
+    }
+
+    size_t total_additions = 0;
+    for (const auto& v : add_to_row) total_additions += v.size();
+
+    std::vector<int> new_rows(local_rows + 1, 0);
+    std::vector<int> new_cols;
+    new_cols.reserve(cols.size() + total_additions);
+
+    for (int i = 0; i < local_rows; i++) {
+        const size_t start_idx = new_cols.size();
+
+        new_cols.insert(new_cols.end(),
+                        cols.begin() + rows[i], cols.begin() + rows[i + 1]);
+        new_cols.insert(new_cols.end(),
+                        add_to_row[i].begin(), add_to_row[i].end());
+
+        std::sort(new_cols.begin() + start_idx, new_cols.end());
+        new_cols.erase(std::unique(new_cols.begin() + start_idx, new_cols.end()),
+                       new_cols.end());
+
+        new_rows[i + 1] = static_cast<int>(new_cols.size());
+    }
+
+    cols = std::move(new_cols);
+    rows = std::move(new_rows);
 }

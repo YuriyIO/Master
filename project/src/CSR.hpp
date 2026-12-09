@@ -35,12 +35,16 @@ public:
     void printVDist();
     void printCSR_diag();
     void printDiagElems_diag();
+    void symmetrize();
 
 private:
     void readCSR();
     void deleteDiagElems();
     void addDiagElems();
     void computeVtxDist();
+    void sortRows();
+    int  findOwnerRank(int v) const;
+    bool edgeExists(int row_loc, int u_glob) const;
 };
 
 #endif
